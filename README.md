@@ -3,7 +3,7 @@
 nRF52 SoC emulator in Rust, one crate for the three chips of the family: nRF52832, nRF52833 and
 nRF52840. The Cortex-M4F is [rax](https://github.com/Georges760/rax)'s Cortex-M core (its
 `feat/cortex-m4f` branch, our additions not upstream yet: the Private Peripheral Bus as memory,
-the Floating-point Extension with the Cortex-M4F's FPv4-SP-D16); around it the memory map and the
+the Floating-point Extension with the Cortex-M4F's FPv4-SP-D16, the fast loop); around it the memory map and the
 peripheral models of the nRF52 Product Specifications. Board emulators build on it: they drive the
 pins, put bytes on the UART lines, attach devices to the I2C buses, and see the pin levels (with a
 watcher called on every change), the bytes the UARTEs send and what the firmware leaves in the flash.
@@ -80,6 +80,7 @@ peripheral and as central.
 | Part | Status |
 |---|---|
 | Variants | nRF52832 (512 KB flash, 64 KB RAM, P0, 8-bit EasyDMA counts), nRF52833 (512 KB, 128 KB, P0 and P1.00-09, UARTE1), nRF52840 (1 MB, 256 KB, P0 and P1.00-15, UARTE1) |
+| Fast loop | with `set_fast(true)`, the instructions run in rax's fast loop (`CortexMCpu::run_fast`) where it can: the same instructions in the same virtual time; the memories answer its plain accesses, the memory changed behind the core's stores (EasyDMA, NVMC erases, the SoftDevice model, the board, the data RAM rewritten under code run through its alias) is reported to the core's cache of decoded code |
 | Memories | flash, data RAM and its code alias at 0x0080_0000, FICR (part, variant, package, sizes, device ID and address), UICR |
 | NVMC | programming with WEN (bits only cleared), page, UICR and full erases, always ready |
 | Peripheral interface | tasks, events, SHORTS, INTEN/INTENSET/INTENCLR, interrupt `n` for peripheral ID `n`, 32-bit registers with narrower accesses merged |

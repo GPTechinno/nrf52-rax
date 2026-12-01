@@ -9,8 +9,16 @@
 //! the flash it is given, ERASEALL the flash and the UICR, ERASEUICR the
 //! UICR; with CONFIG.PEEN, ERASEPAGEPARTIAL erases its page at the first
 //! call.
+//!
+//! The memories answer the core's plain accesses (rax's fast loop), the
+//! peripherals and the NVMC do not, nor do the flash and the UICR to a
+//! store. The bus reports the memory it changes behind the core's stores,
+//! for the core's cache of decoded code: the erases, and the data RAM
+//! written in a page read through its code alias (code may run there, at
+//! the other address), which takes no plain store.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rax::isa::arm::common::cpu::AccessType;
@@ -41,6 +49,11 @@ const ERASEPAGEPARTIAL: u32 = 0x518;
 const WEN: u32 = 1;
 const EEN: u32 = 2;
 const PEEN: u32 = 4;
+/// The pages of the data RAM marked when read through the code alias.
+const ALIAS_PAGE: usize = 0x1000;
+
+/// Memory changed behind the core's stores: address and length.
+pub type Written = Arc<Mutex<Vec<(u32, u32)>>>;
 
 pub struct Bus {
     pub flash: Vec<u8>,
@@ -52,6 +65,9 @@ pub struct Bus {
     nvmc: RegFile,
     periph: Arc<Mutex<Peripherals>>,
     exclusive: Option<(u64, u8)>,
+    /// The pages of the data RAM read through the code alias, a bit each.
+    alias_pages: AtomicU64,
+    pub written: Written,
 }
 
 impl fmt::Debug for Bus {
@@ -78,10 +94,21 @@ fn within(address: u64, len: usize, base: u32, size: usize) -> Option<usize> {
     (offset + len <= size).then_some(offset)
 }
 
+/// The bits of the pages of `len` bytes from `offset` in the data RAM.
+fn page_bits(offset: usize, len: usize) -> u64 {
+    let first = offset / ALIAS_PAGE;
+    let last = (offset + len.max(1) - 1) / ALIAS_PAGE;
+    (first..=last).fold(0, |bits, page| {
+        bits | 1u64.checked_shl(page as u32).unwrap_or(0)
+    })
+}
+
 /// Where an access lands among the memories.
 enum Area {
     Flash,
     Ram,
+    /// The data RAM through its code alias.
+    CodeRam,
     Ficr,
     Uicr,
     Rom,
@@ -99,7 +126,28 @@ impl Bus {
             nvmc: RegFile::with(&[(0x51C, 0x0A), (0x540, 0x0000_0001)]),
             periph,
             exclusive: None,
+            alias_pages: AtomicU64::new(0),
+            written: Arc::default(),
         }
+    }
+
+    fn note(&self, address: u32, len: usize) {
+        self.written
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((address, len as u32));
+    }
+
+    /// The bytes of `area` at `o` into `buf`, marking the pages read through
+    /// the code alias.
+    fn copy_out(&self, area: &Area, o: usize, buf: &mut [u8]) {
+        if let Area::CodeRam = area {
+            let bits = page_bits(o, buf.len());
+            if self.alias_pages.load(Ordering::Relaxed) & bits != bits {
+                self.alias_pages.fetch_or(bits, Ordering::Relaxed);
+            }
+        }
+        buf.copy_from_slice(&self.bytes(area)[o..o + buf.len()]);
     }
 
     fn area(&self, address: u64, len: usize) -> Option<(Area, usize)> {
@@ -110,7 +158,7 @@ impl Bus {
             return Some((Area::Ram, o));
         }
         if let Some(o) = within(address, len, CODE_RAM, self.ram.len()) {
-            return Some((Area::Ram, o));
+            return Some((Area::CodeRam, o));
         }
         if let Some(o) = within(address, len, FICR, INFO_SIZE) {
             return Some((Area::Ficr, o));
@@ -124,7 +172,7 @@ impl Bus {
     fn bytes(&self, area: &Area) -> &[u8] {
         match area {
             Area::Flash => &self.flash,
-            Area::Ram => &self.ram,
+            Area::Ram | Area::CodeRam => &self.ram,
             Area::Ficr => &self.ficr,
             Area::Uicr => &self.uicr,
             Area::Rom => &self.rom,
@@ -139,7 +187,7 @@ impl Bus {
         };
         let target = match area {
             Area::Flash => &mut self.flash,
-            Area::Ram => &mut self.ram,
+            Area::Ram | Area::CodeRam => &mut self.ram,
             Area::Uicr => &mut self.uicr,
             Area::Ficr | Area::Rom => return false,
         };
@@ -160,9 +208,15 @@ impl Bus {
         let page = address as usize & !(PAGE_SIZE - 1);
         if page + PAGE_SIZE <= self.flash.len() {
             self.flash[page..page + PAGE_SIZE].fill(0xFF);
+            self.note(page as u32, PAGE_SIZE);
         } else if address & !0xFFF == UICR {
-            self.uicr.fill(0xFF);
+            self.erase_uicr();
         }
+    }
+
+    fn erase_uicr(&mut self) {
+        self.uicr.fill(0xFF);
+        self.note(UICR, INFO_SIZE);
     }
 
     fn nvmc_write(&mut self, offset: u32, size: u32, value: u32) {
@@ -173,9 +227,10 @@ impl Bus {
             ERASEPAGEPARTIAL if self.nvmc_config & PEEN != 0 => self.erase_page(word),
             ERASEALL if self.nvmc_config & EEN != 0 && word & 1 != 0 => {
                 self.flash.fill(0xFF);
-                self.uicr.fill(0xFF);
+                self.note(0, self.flash.len());
+                self.erase_uicr();
             }
-            ERASEUICR if self.nvmc_config & EEN != 0 && word & 1 != 0 => self.uicr.fill(0xFF),
+            ERASEUICR if self.nvmc_config & EEN != 0 && word & 1 != 0 => self.erase_uicr(),
             READY | READYNEXT | ERASEPAGE | ERASEPCR0 | ERASEPAGEPARTIAL | ERASEALL | ERASEUICR => {
             }
             o => self.nvmc.set(o, word),
@@ -240,17 +295,43 @@ impl ArmMemory for Bus {
     fn read(&self, address: u64, buf: &mut [u8]) -> MemResult<()> {
         match self.area(address, buf.len()) {
             Some((area, o)) => {
-                buf.copy_from_slice(&self.bytes(&area)[o..o + buf.len()]);
+                self.copy_out(&area, o, buf);
                 Ok(())
             }
             None => self.mmio_read(address, buf),
         }
     }
 
+    fn read_plain(&self, address: u64, buf: &mut [u8]) -> bool {
+        match self.area(address, buf.len()) {
+            Some((area, o)) => {
+                self.copy_out(&area, o, buf);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn write_plain(&mut self, address: u64, data: &[u8]) -> bool {
+        match self.area(address, data.len()) {
+            Some((Area::Ram, o)) if *self.alias_pages.get_mut() & page_bits(o, data.len()) == 0 => {
+                self.ram[o..o + data.len()].copy_from_slice(data);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn write(&mut self, address: u64, data: &[u8]) -> MemResult<()> {
         match self.area(address, data.len()) {
-            Some((Area::Ram, o)) => {
+            Some((area @ (Area::Ram | Area::CodeRam), o)) => {
                 self.ram[o..o + data.len()].copy_from_slice(data);
+                // code may run from these bytes at their other address
+                if matches!(area, Area::CodeRam)
+                    || *self.alias_pages.get_mut() & page_bits(o, data.len()) != 0
+                {
+                    self.note(RAM_BASE + o as u32, data.len());
+                }
                 Ok(())
             }
             Some((area @ (Area::Flash | Area::Uicr), o)) => {
@@ -355,6 +436,49 @@ mod tests {
 
     /// The stock Dive Adapter firmware tells the chip by the ROM table's
     /// PID2 (`(*0xF000_0FE8 & 0xF0) != 0x30`); unmapped, the read faulted.
+    #[test]
+    fn plain_accesses_reach_the_memories_and_a_page_run_through_the_alias_reports_its_writes() {
+        let mut bus = bus();
+        let mut word = [0; 4];
+        assert!(bus.read_plain(0x100, &mut word), "flash");
+        assert!(bus.read_plain(u64::from(FICR), &mut word));
+        assert!(!bus.read_plain(u64::from(NVMC + READY), &mut word), "NVMC");
+        assert!(!bus.write_plain(0x100, &word), "flash takes no plain store");
+        assert!(bus.write_plain(u64::from(RAM_BASE + 0x1000), &[1, 2, 3, 4]));
+        assert!(bus.written.lock().unwrap().is_empty());
+        // code read at the alias of that page: its stores go through `write`,
+        // which reports them; the page next to it keeps its plain stores
+        assert!(bus.read_plain(u64::from(CODE_RAM + 0x1000), &mut word));
+        assert_eq!(word, [1, 2, 3, 4]);
+        assert!(!bus.write_plain(u64::from(RAM_BASE + 0x1FFC), &word));
+        assert!(bus.write_plain(u64::from(RAM_BASE + 0x2000), &word));
+        bus.write(u64::from(RAM_BASE + 0x1004), &[5, 6]).unwrap();
+        assert!(
+            !bus.write_plain(u64::from(CODE_RAM + 0x3000), &word),
+            "alias"
+        );
+        bus.write(u64::from(CODE_RAM + 0x3000), &word).unwrap();
+        assert_eq!(
+            *bus.written.lock().unwrap(),
+            [(RAM_BASE + 0x1004, 2), (RAM_BASE + 0x3000, 4)]
+        );
+    }
+
+    #[test]
+    fn the_nvmc_reports_what_it_erases() {
+        let mut bus = bus();
+        bus.write(u64::from(NVMC + CONFIG), &EEN.to_le_bytes())
+            .unwrap();
+        bus.write(u64::from(NVMC + ERASEPAGE), &0x1004u32.to_le_bytes())
+            .unwrap();
+        bus.write(u64::from(NVMC + ERASEUICR), &1u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            *bus.written.lock().unwrap(),
+            [(0x1000, PAGE_SIZE as u32), (UICR, INFO_SIZE as u32)]
+        );
+    }
+
     #[test]
     fn the_rom_table_names_the_chip_and_ignores_writes() {
         let mut bus = bus();

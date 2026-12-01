@@ -18,6 +18,12 @@
 //! With [`Config::softdevice`], a supervisor call is answered by the
 //! SoftDevice model ([`crate::softdevice`]) as soon as the instruction runs,
 //! and the stack's events pend SWI2/EGU2.
+//!
+//! With [`Nrf52::set_fast`], the instructions run in rax's fast loop where
+//! it can: the same instructions in the same virtual time. The memory
+//! changed behind the core's stores (EasyDMA, the NVMC's erases, the
+//! SoftDevice model, the board) is reported to the core's cache of decoded
+//! code, at both addresses of the data RAM.
 
 mod bus;
 
@@ -29,7 +35,7 @@ use rax::isa::arm::common::cpu::{ArmCpu, CpuExit};
 use rax::isa::arm::common::memory::ArmMemory;
 use rax::isa::arm::cortex_m::{CortexMCpu, CortexMVariant};
 
-use bus::Bus;
+use bus::{Bus, Written};
 pub use bus::{CODE_RAM, FICR, RAM_BASE, UICR};
 
 use crate::devices::clock::{RESET_DOG, RESET_SREQ};
@@ -43,6 +49,8 @@ const SLICE: u32 = 256;
 const PS_PER_CYCLE: u64 = 15_625;
 /// RESETREAS.OFF: woken from System OFF by a pin.
 const RESET_OFF: u32 = 1 << 16;
+/// The largest data RAM, 256 KB.
+const RAM_MAX: u32 = 0x4_0000;
 
 pub struct Config {
     pub variant: Variant,
@@ -111,6 +119,21 @@ pub struct Nrf52 {
     softdevice: Option<SoftDevice>,
     /// Supervisor calls with no SoftDevice to answer them, noted once.
     svc_noted: bool,
+    /// Run in rax's fast loop.
+    fast: bool,
+    /// The bus's reports of the memory it changed behind the core's stores.
+    written: Written,
+}
+
+/// Tells the core's cache of decoded code that `len` bytes at `address`
+/// changed, at both addresses of the data RAM.
+fn note_written(cpu: &mut CortexMCpu, address: u32, len: u32) {
+    cpu.note_write(address, len);
+    if (RAM_BASE..RAM_BASE + RAM_MAX).contains(&address) {
+        cpu.note_write(address - RAM_BASE + CODE_RAM, len);
+    } else if (CODE_RAM..CODE_RAM + RAM_MAX).contains(&address) {
+        cpu.note_write(address - CODE_RAM + RAM_BASE, len);
+    }
 }
 
 /// The core's registers and memory, as a SoftDevice call sees them.
@@ -132,7 +155,11 @@ impl Guest for CoreGuest<'_> {
             .map(|()| buf)
     }
     fn write(&mut self, address: u32, data: &[u8]) -> bool {
-        self.0.memory_mut().write(u64::from(address), data).is_ok()
+        let ok = self.0.memory_mut().write(u64::from(address), data).is_ok();
+        if ok {
+            note_written(self.0, address, data.len() as u32);
+        }
+        ok
     }
 }
 
@@ -178,6 +205,7 @@ impl Nrf52 {
                 ));
             }
         }
+        let written = bus.written.clone();
         let mut cpu = CortexMCpu::new(CortexMVariant::CortexM4, Box::new(bus));
         cpu.set_floating_point(true);
         cpu.map_private_peripheral_bus(true);
@@ -195,6 +223,8 @@ impl Nrf52 {
             resets: Vec::new(),
             softdevice: cfg.softdevice.then(SoftDevice::new),
             svc_noted: false,
+            fast: false,
+            written,
         };
         machine.cpu.reset();
         machine.service();
@@ -229,6 +259,7 @@ impl Nrf52 {
     pub fn power_on(&mut self) {
         let ram = vec![0u8; self.variant.ram_size()];
         let _ = self.cpu.memory_mut().write(u64::from(RAM_BASE), &ram);
+        note_written(&mut self.cpu, RAM_BASE, ram.len() as u32);
         self.periph().power_on_reset();
         self.softdevice = self.softdevice.take().map(SoftDevice::after_reset);
         self.cpu.reset();
@@ -291,10 +322,21 @@ impl Nrf52 {
     }
 
     pub fn write_u32(&mut self, address: u32, value: u32) -> bool {
-        self.cpu
+        let ok = self
+            .cpu
             .memory_mut()
             .write(u64::from(address), &value.to_le_bytes())
-            .is_ok()
+            .is_ok();
+        if ok {
+            note_written(&mut self.cpu, address, 4);
+        }
+        ok
+    }
+
+    /// Runs the core's instructions in rax's fast loop where it can (off by
+    /// default): the same instructions in the same virtual time, faster.
+    pub fn set_fast(&mut self, on: bool) {
+        self.fast = on;
     }
 
     /// The flash, as the firmware left it.
@@ -326,6 +368,13 @@ impl Nrf52 {
             let target = self.next_event.map_or(end, |t| t.clamp(self.now + 1, end));
             let mut slice = 0;
             while self.now < target && slice < SLICE {
+                if self.fast {
+                    let ran = self.run_fast(target, SLICE - slice);
+                    if ran > 0 {
+                        slice += ran as u32;
+                        continue;
+                    }
+                }
                 let pc = self.pc();
                 self.clock.pc.store(pc, Ordering::Relaxed);
                 match self.cpu.step() {
@@ -372,6 +421,28 @@ impl Nrf52 {
         None
     }
 
+    /// Runs in the core's fast loop up to `target`, at most `room`
+    /// instructions (one cycle each); how many ran.
+    fn run_fast(&mut self, target: u64, room: u32) -> u64 {
+        self.take_bus_writes();
+        let budget = (target - self.now)
+            .div_ceil(PS_PER_CYCLE)
+            .min(u64::from(room));
+        let ran = self.cpu.run_fast(budget);
+        self.now += ran * PS_PER_CYCLE;
+        self.instructions += ran;
+        self.clock.now.store(self.now, Ordering::Relaxed);
+        ran
+    }
+
+    /// Passes the bus's reports of the memory it changed to the core.
+    fn take_bus_writes(&mut self) {
+        let written = std::mem::take(&mut *self.written.lock().unwrap_or_else(|e| e.into_inner()));
+        for (address, len) in written {
+            note_written(&mut self.cpu, address, len);
+        }
+    }
+
     /// A supervisor call: answered by the SoftDevice model if there is one.
     fn supervisor_call(&mut self, imm: u32) {
         let now = self.now;
@@ -384,7 +455,9 @@ impl Nrf52 {
                 }
                 if enabled {
                     // IPR bytes are MSB-aligned; the nRF52 implements three bits
-                    self.cpu.nvic_mut().set_priority(EVENT_IRQ, EVENT_IRQ_PRIORITY << 5);
+                    self.cpu
+                        .nvic_mut()
+                        .set_priority(EVENT_IRQ, EVENT_IRQ_PRIORITY << 5);
                 }
                 answered
             }
@@ -422,12 +495,13 @@ impl Nrf52 {
     fn service(&mut self) {
         let periph = self.periph.clone();
         let ram = self.variant.ram_size() as u32;
-        let lines = {
+        let (lines, written) = {
             let mut p = periph.lock().unwrap_or_else(|e| e.into_inner());
             let mut dma = RamDma {
                 memory: self.cpu.memory_mut(),
                 end: RAM_BASE + ram,
                 faults: Vec::new(),
+                written: Vec::new(),
             };
             self.next_event = p.update(self.now, &mut dma);
             let faults = dma.faults;
@@ -435,8 +509,12 @@ impl Nrf52 {
                 p.log
                     .push(format!("EasyDMA outside the data RAM: {address:#010x}"));
             }
-            p.irq_lines()
+            (p.irq_lines(), dma.written)
         };
+        for (address, len) in written {
+            note_written(&mut self.cpu, address, len);
+        }
+        self.take_bus_writes();
         let nvic = self.cpu.nvic_mut();
         for irq in lines {
             if !nvic.is_pending(irq) && !nvic.is_active(irq) {
@@ -504,6 +582,8 @@ struct RamDma<'a> {
     memory: &'a mut dyn ArmMemory,
     end: u32,
     faults: Vec<u32>,
+    /// What it wrote: address, length.
+    written: Vec<(u32, u32)>,
 }
 
 impl RamDma<'_> {
@@ -532,6 +612,126 @@ impl Dma for RamDma<'_> {
         if data.is_empty() {
             return true;
         }
-        self.allowed(address, data.len()) && self.memory.write(u64::from(address), data).is_ok()
+        let ok = self.allowed(address, data.len())
+            && self.memory.write(u64::from(address), data).is_ok();
+        if ok {
+            self.written.push((address, data.len() as u32));
+        }
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An ELF with no segment: the program comes as an image.
+    fn empty_elf() -> Vec<u8> {
+        let mut elf = vec![0u8; 52];
+        elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[40..42].copy_from_slice(&52u16.to_le_bytes());
+        elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+        elf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        elf
+    }
+
+    fn movw(rd: u16, imm: u16) -> [u16; 2] {
+        [
+            0xF240 | ((imm >> 11) & 1) << 10 | imm >> 12,
+            ((imm >> 8) & 7) << 12 | rd << 8 | (imm & 0xFF),
+        ]
+    }
+
+    fn mov32(code: &mut Vec<u16>, rd: u16, value: u32) {
+        code.extend(movw(rd, value as u16));
+        let [hi, lo] = movw(rd, (value >> 16) as u16);
+        code.extend([hi | 0x80, lo]); // movt
+    }
+
+    /// Code in RAM: `movs r0, #imm; bx lr`.
+    fn returns(imm: u32) -> u32 {
+        0x4770_2000 | imm
+    }
+
+    const FUNCTION: u32 = RAM_BASE + 0x1000;
+    /// SysTick's interrupts counted in r7.
+    const HANDLER: u32 = 0x80;
+    const MAIN: u32 = 0x100;
+
+    /// SysTick every 1000 cycles; then, over and over, a call to a function
+    /// in RAM through the code alias, which the program rewrites after each
+    /// call (through the data RAM) to return 5 or 9 in turn, summed in r5.
+    fn chip() -> Nrf52 {
+        let mut main = Vec::new();
+        mov32(&mut main, 0, 0xE000_E010);
+        mov32(&mut main, 1, 999);
+        main.extend([0x6041, 0x2107, 0x6001]); // str r1, [r0, #4]; movs r1, #7; str r1, [r0]
+        mov32(&mut main, 2, FUNCTION);
+        mov32(&mut main, 3, returns(5));
+        main.push(0x6013); // str r3, [r2]
+        let top = main.len();
+        mov32(&mut main, 4, FUNCTION - RAM_BASE + CODE_RAM + 1);
+        main.extend([
+            0x47A0, // blx r4
+            0x182D, // adds r5, r5, r0
+            0xF083, 0x030C, // eor.w r3, r3, #12: returns 5 <-> 9
+            0x6013, // str r3, [r2]
+            0x6816, // ldr r6, [r2]
+            0x1976, // adds r6, r6, r5
+        ]);
+        let back = (top as i32 - (main.len() as i32 + 2)) as u16 & 0x7FF;
+        main.push(0xE000 | back); // b top
+        let mut flash = vec![0u8; 0x400];
+        flash[..4].copy_from_slice(&(RAM_BASE + 0x8000).to_le_bytes());
+        flash[4..8].copy_from_slice(&(MAIN | 1).to_le_bytes());
+        flash[0x3C..0x40].copy_from_slice(&(HANDLER | 1).to_le_bytes());
+        let handler: [u16; 2] = [0x3701, 0x4770]; // adds r7, #1; bx lr
+        for (at, code) in [(HANDLER, &handler[..]), (MAIN, &main[..])] {
+            for (i, h) in code.iter().enumerate() {
+                let o = at as usize + 2 * i;
+                flash[o..o + 2].copy_from_slice(&h.to_le_bytes());
+            }
+        }
+        let mut cfg = Config::new(Variant::Nrf52833);
+        cfg.images.push((0, flash));
+        Nrf52::new(cfg, &empty_elf()).unwrap()
+    }
+
+    /// The core's registers, its counts, the time and the RAM.
+    fn state(chip: &Nrf52) -> ([u32; 16], u64, u64, Vec<u8>) {
+        let ram = chip.read_bytes(RAM_BASE, chip.variant.ram_size()).unwrap();
+        (chip.registers(), chip.instructions, chip.now, ram)
+    }
+
+    #[test]
+    fn the_fast_loop_gives_the_same_runs() {
+        let run = |fast: bool| {
+            let mut chip = chip();
+            chip.set_fast(fast);
+            let mut states = Vec::new();
+            // the board rewrites the function between runs too
+            for (i, value) in [returns(11), returns(17), returns(23)]
+                .into_iter()
+                .enumerate()
+            {
+                assert!(
+                    chip.run_for(3_000_000_000 + 77_777_777 * i as u64)
+                        .is_none()
+                );
+                states.push(state(&chip));
+                chip.write_u32(FUNCTION, value);
+            }
+            assert!(chip.run_for(1_000_000_000).is_none());
+            states.push(state(&chip));
+            states
+        };
+        let reference = run(false);
+        let last = &reference.last().unwrap().0;
+        assert!(last[7] > 100, "SysTick's interrupts: {}", last[7]);
+        assert!(last[5] > 10_000, "the calls: {}", last[5]);
+        assert_eq!(run(true), reference);
     }
 }

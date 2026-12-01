@@ -3,7 +3,10 @@
 //! accesses to peripherals not modelled, and why it stopped.
 //!
 //! run [--variant 52832|52833|52840] [--ms N] [--hex FILE]... [--boot ADDRESS] [--softdevice]
-//!     [--i2c PORT.PIN:ADDR]... [--trace START:END] ELF
+//!     [--i2c PORT.PIN:ADDR]... [--trace START:END] [--fast] ELF
+//!
+//! `--fast` runs the instructions in rax's fast loop where it can
+//! ([`Nrf52::set_fast`]).
 //!
 //! `--softdevice` answers the SoftDevice's calls (with `--boot 27000` for an
 //! application linked above S140 7.x) and prints what happens on its BLE
@@ -81,6 +84,7 @@ fn main() -> Result<(), String> {
     let mut trace = None;
     let mut boot = 0;
     let mut softdevice = false;
+    let mut fast = false;
     let mut sinks: Vec<(u32, u8)> = Vec::new();
     let mut elf_path = None;
     let mut args = std::env::args().skip(1);
@@ -100,6 +104,7 @@ fn main() -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
             }
             "--softdevice" => softdevice = true,
+            "--fast" => fast = true,
             "--i2c" => {
                 // PORT.PIN of SCL, and the 7-bit address in hex: 0.27:3c
                 let v = args.next().ok_or("--i2c PORT.PIN:ADDRESS")?;
@@ -141,6 +146,7 @@ fn main() -> Result<(), String> {
     config.boot_address = boot;
     config.softdevice = softdevice;
     let mut chip = Nrf52::new(config, &elf)?;
+    chip.set_fast(fast);
     chip.periph().trace = trace;
     let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for (scl, address) in sinks {
