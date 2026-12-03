@@ -828,7 +828,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "rax"
 version = "0.1.0"
-source = "git+https://github.com/Georges760/rax?branch=feat%2Fcortex-m4f#55ba04de37847b8fc9b5724fb543ecb257bbda8f"
+source = "git+https://github.com/Georges760/rax?rev=9a0dcf88290308144046a9245d6c72aa0e365538#9a0dcf88290308144046a9245d6c72aa0e365538"
 dependencies = [
  "bitflags",
  "clap",

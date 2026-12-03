@@ -10,9 +10,9 @@ keywords = ["nrf52", "nordic", "emulator", "cortex-m"]
 categories = ["emulators", "embedded", "simulation"]
 
 [dependencies]
-# rax with its Cortex-M additions not upstream yet, from the `feat/cortex-m4f` branch of the fork;
-# a version replaces it once rax is on crates.io
-rax = { git = "https://github.com/Georges760/rax", branch = "feat/cortex-m4f", default-features = false }
+# rax with its Cortex-M additions not upstream yet, at a commit of the `feat/cortex-m4f`
+# branch of the fork; a version replaces it once rax is on crates.io
+rax = { git = "https://github.com/Georges760/rax", rev = "9a0dcf88290308144046a9245d6c72aa0e365538", default-features = false }
 goblin = "0.10"
 
 [dev-dependencies]

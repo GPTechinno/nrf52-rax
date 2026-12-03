@@ -10,9 +10,10 @@ watcher called on every change), the bytes the UARTEs send and what the firmware
 
 ## Building
 
-rax is not on crates.io yet, so this crate takes it from git: the `feat/cortex-m4f` branch of
-[Georges760/rax](https://github.com/Georges760/rax). Cargo checks out the whole repository, its
-research documents included: about 3.5 GB in `~/.cargo/git`. devenv (stable Rust).
+rax is not on crates.io yet, so this crate takes it from git: a commit of the `feat/cortex-m4f`
+branch of [Georges760/rax](https://github.com/Georges760/rax), named by its `rev` in `Cargo.toml`,
+so that a crate taking this one builds the rax it was tested with. Cargo checks out the whole
+repository, its research documents included: about 3.5 GB in `~/.cargo/git`. devenv (stable Rust).
 
 ## Use
 
